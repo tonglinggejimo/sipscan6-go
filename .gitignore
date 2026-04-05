@@ -1,0 +1,20 @@
+# Build outputs
+dist/
+sipscan6-go
+sipscan6-go-linux-amd64
+sipscan6-go-linux-arm64
+
+# Runtime artifacts
+logs/
+results/
+positives/
+summaries/
+input/
+*.jsonl
+*.csv
+*.log
+sip_confirmed_all.txt
+
+# Local/editor/system noise
+.DS_Store
+Thumbs.db
