@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,17 +25,28 @@ import (
 var ErrNoSIPResponse = errors.New("no sip response")
 var regexCache sync.Map
 
+type Transport string
+
+const (
+	TransportUDP Transport = "UDP"
+	TransportTCP Transport = "TCP"
+	TransportTLS Transport = "TLS"
+)
+
 type Config struct {
-	Method   string
-	Port     int
-	Workers  int
-	Timeout  time.Duration
-	Retries  int
-	LocalIP  string
-	UA       string
-	FromUser string
-	ToUser   string
-	JSON     bool
+	Method        string
+	Port          int
+	Workers       int
+	Timeout       time.Duration
+	Retries       int
+	LocalIP       string
+	UA            string
+	FromUser      string
+	ToUser        string
+	Transports    []Transport
+	TLSInsecure   bool
+	TLSServerName string
+	JSON          bool
 }
 
 type Target struct {
@@ -71,6 +84,11 @@ type Counters struct {
 	Scanned  atomic.Uint64
 	Positive atomic.Uint64
 	Errors   atomic.Uint64
+}
+
+type ProbeJob struct {
+	Target    Target
+	Transport Transport
 }
 
 func randomToken(n int) string {
@@ -168,6 +186,56 @@ func parseTarget(line string, defaultPort int) (Target, error) {
 	return Target{Original: line, Host: line, Port: defaultPort}, nil
 }
 
+func parseTransports(value string) ([]Transport, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return []Transport{TransportUDP}, nil
+	}
+
+	seen := make(map[Transport]struct{})
+	out := make([]Transport, 0, 3)
+	for _, part := range strings.Split(value, ",") {
+		token := strings.ToUpper(strings.TrimSpace(part))
+		if token == "" {
+			continue
+		}
+
+		var transport Transport
+		switch token {
+		case string(TransportUDP):
+			transport = TransportUDP
+		case string(TransportTCP):
+			transport = TransportTCP
+		case string(TransportTLS):
+			transport = TransportTLS
+		default:
+			return nil, fmt.Errorf("unsupported transport %q", part)
+		}
+
+		if _, ok := seen[transport]; ok {
+			continue
+		}
+		seen[transport] = struct{}{}
+		out = append(out, transport)
+	}
+
+	if len(out) == 0 {
+		return nil, errors.New("no valid transports specified")
+	}
+	return out, nil
+}
+
+func formatTransports(transports []Transport) string {
+	if len(transports) == 0 {
+		return string(TransportUDP)
+	}
+	parts := make([]string, 0, len(transports))
+	for _, transport := range transports {
+		parts = append(parts, string(transport))
+	}
+	return strings.Join(parts, ",")
+}
+
 func detectLocalIPv6() string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -205,25 +273,39 @@ func detectLocalIPv6() string {
 }
 
 func buildRequest(method, localHost string, localPort int, target Target, ua, fromUser, toUser, branch, callID, tag string) string {
+	return buildRequestForTransport(TransportUDP, method, localHost, localPort, target, ua, fromUser, toUser, branch, callID, tag)
+}
+
+func buildRequestForTransport(transport Transport, method, localHost string, localPort int, target Target, ua, fromUser, toUser, branch, callID, tag string) string {
 	targetHost := formatSIPHost(target.Host)
 	localHost = formatSIPHost(localHost)
 	method = strings.ToUpper(method)
 
-	requestURI := fmt.Sprintf("sip:%s@%s", toUser, targetHost)
+	viaProto := string(transport)
+	scheme := "sip"
+	contactScheme := "sip"
+	contactTransport := fmt.Sprintf(";transport=%s", viaProto)
+	if transport == TransportTLS {
+		scheme = "sips"
+		contactScheme = "sips"
+		contactTransport = ""
+	}
+
+	requestURI := fmt.Sprintf("%s:%s@%s", scheme, toUser, targetHost)
 	switch method {
 	case "REGISTER", "ACK", "NOTIFY":
-		requestURI = fmt.Sprintf("sip:%s", targetHost)
+		requestURI = fmt.Sprintf("%s:%s", scheme, targetHost)
 	}
 
 	lines := []string{
 		fmt.Sprintf("%s %s SIP/2.0", method, requestURI),
-		fmt.Sprintf("Via: SIP/2.0/UDP %s:%d;branch=z9hG4bK-%s;rport", localHost, localPort, branch),
+		fmt.Sprintf("Via: SIP/2.0/%s %s:%d;branch=z9hG4bK-%s;rport", viaProto, localHost, localPort, branch),
 		"Max-Forwards: 70",
-		fmt.Sprintf("From: <sip:%s@%s>;tag=%s", fromUser, targetHost, tag),
-		fmt.Sprintf("To: <sip:%s@%s>", toUser, targetHost),
+		fmt.Sprintf("From: <%s:%s@%s>;tag=%s", contactScheme, fromUser, targetHost, tag),
+		fmt.Sprintf("To: <%s:%s@%s>", scheme, toUser, targetHost),
 		fmt.Sprintf("Call-ID: %s", callID),
 		fmt.Sprintf("CSeq: 1 %s", method),
-		fmt.Sprintf("Contact: <sip:%s@%s:%d;transport=UDP>", fromUser, localHost, localPort),
+		fmt.Sprintf("Contact: <%s:%s@%s:%d%s>", contactScheme, fromUser, localHost, localPort, contactTransport),
 		fmt.Sprintf("User-Agent: %s", ua),
 		"Accept: application/sdp",
 		"Content-Length: 0",
@@ -233,9 +315,15 @@ func buildRequest(method, localHost string, localPort int, target Target, ua, fr
 	return strings.Join(lines, "\r\n")
 }
 
+func splitSIPLines(text string) []string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	return strings.Split(text, "\n")
+}
+
 func parseSIPResponse(data []byte) (SIPResponse, bool) {
 	text := string(data)
-	lines := strings.Split(text, "\r\n")
+	lines := splitSIPLines(text)
 	if len(lines) == 0 || !strings.HasPrefix(lines[0], "SIP/2.0 ") {
 		return SIPResponse{}, false
 	}
@@ -333,7 +421,7 @@ func fingerprintResponse(method string, respType string, resp SIPResponse) strin
 		}
 	}
 
-	rawLines := strings.Split(resp.Raw, "\r\n")
+	rawLines := splitSIPLines(resp.Raw)
 
 	add := func(values ...string) {
 		fp = append(fp, values...)
@@ -664,6 +752,111 @@ func sameRemote(addr *net.UDPAddr, target Target) bool {
 	return strings.EqualFold(addr.IP.String(), target.Host)
 }
 
+func classifyResponse(method string, transport Transport, target Target, resp SIPResponse, start time.Time) *ProbeResult {
+	ua := resp.Server
+	if ua == "" {
+		ua = resp.UserAgent
+	}
+	respType := resp.Type
+	if strings.EqualFold(method, "REGISTER") {
+		switch resp.Code {
+		case 401:
+			respType = "Server"
+		case 405:
+			respType = "Device"
+		}
+	}
+	fingerprint := fingerprintResponse(method, respType, resp)
+	return &ProbeResult{
+		Target:      target.Original,
+		Host:        target.Host,
+		Port:        target.Port,
+		Proto:       string(transport),
+		StatusCode:  resp.Code,
+		Reason:      resp.Reason,
+		Type:        respType,
+		UserAgent:   ua,
+		Fingerprint: fingerprint,
+		RTTMs:       float64(time.Since(start).Microseconds()) / 1000.0,
+	}
+}
+
+func readSIPMessage(br *bufio.Reader) ([]byte, error) {
+	var header bytes.Buffer
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		header.WriteString(line)
+		if strings.TrimRight(line, "\r\n") == "" {
+			break
+		}
+	}
+
+	contentLength := 0
+	for _, line := range splitSIPLines(header.String()) {
+		name, value, ok := splitHeader(line)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(name, "Content-Length") || strings.EqualFold(name, "l") {
+			n, err := strconv.Atoi(strings.TrimSpace(value))
+			if err == nil && n > 0 {
+				contentLength = n
+			}
+			break
+		}
+	}
+
+	body := make([]byte, contentLength)
+	if contentLength > 0 {
+		if _, err := io.ReadFull(br, body); err != nil {
+			return nil, err
+		}
+	}
+
+	msg := make([]byte, 0, header.Len()+len(body))
+	msg = append(msg, header.Bytes()...)
+	msg = append(msg, body...)
+	return msg, nil
+}
+
+func isNegativeProbeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNoSIPResponse) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+
+	msg := strings.ToLower(err.Error())
+	negativeFragments := []string{
+		"connection refused",
+		"connection reset by peer",
+		"broken pipe",
+		"no route to host",
+		"network is unreachable",
+		"first record does not look like a tls handshake",
+		"tls: handshake failure",
+		"tls: protocol version not supported",
+		"tls: internal error",
+		"tls: bad certificate",
+		"remote error: tls:",
+	}
+	for _, fragment := range negativeFragments {
+		if strings.Contains(msg, fragment) {
+			return true
+		}
+	}
+	return false
+}
+
 func probeTarget(conn *net.UDPConn, cfg Config, target Target) (*ProbeResult, error) {
 	localPort := conn.LocalAddr().(*net.UDPAddr).Port
 	localIP := cfg.LocalIP
@@ -674,7 +867,7 @@ func probeTarget(conn *net.UDPConn, cfg Config, target Target) (*ProbeResult, er
 	branch := randomToken(8)
 	callID := randomToken(16)
 	tag := randomToken(6)
-	payload := buildRequest(cfg.Method, localIP, localPort, target, cfg.UA, cfg.FromUser, cfg.ToUser, branch, callID, tag)
+	payload := buildRequestForTransport(TransportUDP, cfg.Method, localIP, localPort, target, cfg.UA, cfg.FromUser, cfg.ToUser, branch, callID, tag)
 
 	remote, err := net.ResolveUDPAddr("udp6", net.JoinHostPort(target.Host, strconv.Itoa(target.Port)))
 	if err != nil {
@@ -713,33 +906,119 @@ func probeTarget(conn *net.UDPConn, cfg Config, target Target) (*ProbeResult, er
 			if resp.Code >= 100 && resp.Code < 200 {
 				continue
 			}
-			ua := resp.Server
-			if ua == "" {
-				ua = resp.UserAgent
-			}
-			respType := resp.Type
-			if cfg.Method == "REGISTER" {
-				switch resp.Code {
-				case 401:
-					respType = "Server"
-				case 405:
-					respType = "Device"
-				}
-			}
-			fingerprint := fingerprintResponse(cfg.Method, respType, resp)
-			return &ProbeResult{
-				Target:      target.Original,
-				Host:        target.Host,
-				Port:        target.Port,
-				Proto:       "UDP",
-				StatusCode:  resp.Code,
-				Reason:      resp.Reason,
-				Type:        respType,
-				UserAgent:   ua,
-				Fingerprint: fingerprint,
-				RTTMs:       float64(time.Since(start).Microseconds()) / 1000.0,
-			}, nil
+			return classifyResponse(cfg.Method, TransportUDP, target, resp, start), nil
 		}
+	}
+
+	return nil, ErrNoSIPResponse
+}
+
+func probeReliableConn(conn net.Conn, cfg Config, target Target, transport Transport) (*ProbeResult, error) {
+	localPort := 0
+	localIP := cfg.LocalIP
+	if localAddr, ok := conn.LocalAddr().(*net.TCPAddr); ok {
+		localPort = localAddr.Port
+		if localIP == "" && localAddr.IP != nil {
+			localIP = localAddr.IP.String()
+		}
+	}
+	if localIP == "" {
+		localIP = "::"
+	}
+
+	branch := randomToken(8)
+	callID := randomToken(16)
+	tag := randomToken(6)
+	payload := buildRequestForTransport(transport, cfg.Method, localIP, localPort, target, cfg.UA, cfg.FromUser, cfg.ToUser, branch, callID, tag)
+
+	start := time.Now()
+	deadline := start.Add(cfg.Timeout)
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	if _, err := conn.Write([]byte(payload)); err != nil {
+		return nil, err
+	}
+
+	br := bufio.NewReader(conn)
+	for {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return nil, err
+		}
+		msg, err := readSIPMessage(br)
+		if err != nil {
+			if isNegativeProbeError(err) {
+				return nil, ErrNoSIPResponse
+			}
+			return nil, err
+		}
+		resp, ok := parseSIPResponse(msg)
+		if !ok {
+			continue
+		}
+		if resp.CallID != "" && resp.CallID != callID {
+			continue
+		}
+		if resp.Code >= 100 && resp.Code < 200 {
+			continue
+		}
+		return classifyResponse(cfg.Method, transport, target, resp, start), nil
+	}
+}
+
+func probeTCP(cfg Config, target Target) (*ProbeResult, error) {
+	remote := net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
+	dialer := &net.Dialer{Timeout: cfg.Timeout}
+
+	for attempt := 0; attempt < cfg.Retries; attempt++ {
+		conn, err := dialer.Dial("tcp6", remote)
+		if err != nil {
+			if isNegativeProbeError(err) {
+				continue
+			}
+			return nil, err
+		}
+
+		result, err := probeReliableConn(conn, cfg, target, TransportTCP)
+		_ = conn.Close()
+		if err == nil {
+			return result, nil
+		}
+		if errors.Is(err, ErrNoSIPResponse) || isNegativeProbeError(err) {
+			continue
+		}
+		return nil, err
+	}
+
+	return nil, ErrNoSIPResponse
+}
+
+func probeTLS(cfg Config, target Target) (*ProbeResult, error) {
+	remote := net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
+	dialer := &net.Dialer{Timeout: cfg.Timeout}
+	tlsCfg := &tls.Config{
+		InsecureSkipVerify: cfg.TLSInsecure,
+		ServerName:         cfg.TLSServerName,
+	}
+
+	for attempt := 0; attempt < cfg.Retries; attempt++ {
+		conn, err := tls.DialWithDialer(dialer, "tcp6", remote, tlsCfg)
+		if err != nil {
+			if isNegativeProbeError(err) {
+				continue
+			}
+			return nil, err
+		}
+
+		result, err := probeReliableConn(conn, cfg, target, TransportTLS)
+		_ = conn.Close()
+		if err == nil {
+			return result, nil
+		}
+		if errors.Is(err, ErrNoSIPResponse) || isNegativeProbeError(err) {
+			continue
+		}
+		return nil, err
 	}
 
 	return nil, ErrNoSIPResponse
@@ -787,13 +1066,17 @@ func run(ctx context.Context, cfg Config, r io.Reader, out io.Writer, errOut io.
 	if cfg.ToUser == "" {
 		cfg.ToUser = "100"
 	}
+	if len(cfg.Transports) == 0 {
+		cfg.Transports = []Transport{TransportUDP}
+	}
 	if cfg.LocalIP == "" {
 		cfg.LocalIP = detectLocalIPv6()
 	}
 
-	fmt.Fprintf(errOut, "[*] method=%s workers=%d timeout=%s retries=%d local_ip=%s\n", cfg.Method, cfg.Workers, cfg.Timeout, cfg.Retries, cfg.LocalIP)
+	fmt.Fprintf(errOut, "[*] method=%s transports=%s workers=%d timeout=%s retries=%d local_ip=%s tls_insecure=%t tls_server_name=%s\n",
+		cfg.Method, formatTransports(cfg.Transports), cfg.Workers, cfg.Timeout, cfg.Retries, cfg.LocalIP, cfg.TLSInsecure, cfg.TLSServerName)
 
-	jobs := make(chan Target, cfg.Workers*2)
+	jobs := make(chan ProbeJob, cfg.Workers*2)
 	results := make(chan ProbeResult, cfg.Workers*2)
 	counters := &Counters{}
 	var wg sync.WaitGroup
@@ -814,26 +1097,46 @@ func run(ctx context.Context, cfg Config, r io.Reader, out io.Writer, errOut io.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			conn, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6zero, Port: 0})
-			if err != nil {
-				fmt.Fprintf(errOut, "[!] worker listen error: %v\n", err)
-				counters.Errors.Add(1)
-				return
-			}
-			defer conn.Close()
-			_ = conn.SetReadBuffer(1 << 20)
-			_ = conn.SetWriteBuffer(1 << 20)
+			var udpConn *net.UDPConn
+			defer func() {
+				if udpConn != nil {
+					_ = udpConn.Close()
+				}
+			}()
 
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case target, ok := <-jobs:
+				case job, ok := <-jobs:
 					if !ok {
 						return
 					}
 					counters.Scanned.Add(1)
-					result, err := probeTarget(conn, cfg, target)
+					var (
+						result *ProbeResult
+						err    error
+					)
+					switch job.Transport {
+					case TransportUDP:
+						if udpConn == nil {
+							udpConn, err = net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6zero, Port: 0})
+							if err != nil {
+								fmt.Fprintf(errOut, "[!] worker UDP listen error: %v\n", err)
+								counters.Errors.Add(1)
+								return
+							}
+							_ = udpConn.SetReadBuffer(1 << 20)
+							_ = udpConn.SetWriteBuffer(1 << 20)
+						}
+						result, err = probeTarget(udpConn, cfg, job.Target)
+					case TransportTCP:
+						result, err = probeTCP(cfg, job.Target)
+					case TransportTLS:
+						result, err = probeTLS(cfg, job.Target)
+					default:
+						err = fmt.Errorf("unsupported transport %q", job.Transport)
+					}
 					if err == nil && result != nil {
 						counters.Positive.Add(1)
 						select {
@@ -863,14 +1166,16 @@ func run(ctx context.Context, cfg Config, r io.Reader, out io.Writer, errOut io.
 			counters.Errors.Add(1)
 			continue
 		}
-		select {
-		case jobs <- target:
-		case <-ctx.Done():
-			close(jobs)
-			wg.Wait()
-			close(results)
-			<-writerDone
-			return ctx.Err()
+		for _, transport := range cfg.Transports {
+			select {
+			case jobs <- ProbeJob{Target: target, Transport: transport}:
+			case <-ctx.Done():
+				close(jobs)
+				wg.Wait()
+				close(results)
+				<-writerDone
+				return ctx.Err()
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {

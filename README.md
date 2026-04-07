@@ -1,14 +1,15 @@
 # sipscan6-go
 
-面向大批量 IPv6 目标的轻量级 SIP/UDP 探测器。
+面向大批量 IPv6 目标的轻量级 SIP 探测器，支持 UDP / TCP / TLS。
 
 ## 功能
 - 批量读取 IPv6 目标列表
-- 向 `udp/5060`（或指定端口）发送 SIP `OPTIONS` / `REGISTER`
+- 向指定端口发送 SIP `OPTIONS` / `REGISTER`
+- 支持 `-transports UDP,TCP,TLS`
 - 识别是否返回合法 `SIP/2.0` 响应
 - 提取状态码、`Server` / `User-Agent`、类型（Server / Device / Unknown）
 - 基于 `To-tag`、认证头和特征头做启发式指纹识别（如 Asterisk、FreeSWITCH、OpenSIPS、Kamailio、Yealink、Grandstream 等）
-- 并发 worker 复用 UDP socket，适合大规模列表探测
+- UDP worker 复用 socket；TCP/TLS 按连接探测，适合大规模列表探测
 - 支持带作用域的链路本地 IPv6，例如 `fe80::1%en0`
 
 ## 输入格式
@@ -24,7 +25,7 @@
 ## 用法
 ```bash
 cd <repo-root>
-go run . -input targets.txt -port 5060 -workers 1024 -timeout 1500ms -local-ip 2001:db8::1234
+go run . -input targets.txt -port 5060 -transports UDP,TCP,TLS -workers 1024 -timeout 1500ms -local-ip 2001:db8::1234
 ```
 
 输出为制表符分隔：
@@ -37,6 +38,13 @@ host\tport\tproto\tstatus_code\treason\ttype\tuser_agent\tfingerprint\trtt_ms
 go run . -input targets.txt -json
 ```
 
+TLS 相关选项：
+- `-tls-insecure=true`：跳过证书校验，适合纯 IP 扫描
+- `-tls-server-name example.com`：指定 TLS SNI / ServerName
+
+说明：
+- `-port` 或输入行中的 `|port` 会同时作用于所选 transports。
+- 若要扫标准 SIP/TLS 端口，通常使用 `-port 5061` 或在输入中写 `|5061`。
+
 ## 仓库清理说明
 - 运行时产物（如 `dist/`、`logs/`、`results/`、`positives/`、`summaries/`）已在 `.gitignore` 中忽略。
-- README 中的路径示例使用相对写法，避免暴露本机目录结构。
